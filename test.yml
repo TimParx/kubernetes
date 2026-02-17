@@ -1,0 +1,499 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+  generation: 1
+  labels:
+    app: mongodb-backup
+    backup-mode: manual
+    backup-source: secondary
+    backup-strategy: ebs-snapshot
+  name: mongodb-backup-secondary
+  namespace: boxoffice
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata: {}
+    spec:
+      activeDeadlineSeconds: 1800
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app: mongodb-backup
+        spec:
+          containers:
+          - command:
+            - /bin/bash
+            - "-c"
+            - >
+                  set -e
+                  echo "=========================================="
+                  echo "MongoDB SECONDARY Backup with TLS"
+                  echo "Time: $(date)"
+                  echo "Environment: PRODUCTION"
+                  echo "=========================================="
+                  # Configuration from environment
+                  NAMESPACE="${NAMESPACE:-boxoffice}"
+                  MONGODB_SERVICE="${MONGODB_SERVICE:-mongodb-rs0.boxoffice.svc.cluster.local}"
+                  STATEFULSET_PREFIX="${STATEFULSET_PREFIX:-mongodb-rs0}"
+                  PVC_PREFIX="${PVC_PREFIX:-mongod-data-mongodb-rs0}"
+                  MAX_REPLICATION_LAG_SECONDS="${MAX_REPLICATION_LAG_SECONDS:-300}"
+                  # TLS Configuration
+                  TLS_CA_FILE="${MONGODB_TLS_CA_FILE:-/etc/mongodb-ssl/ca.crt}"
+                  TLS_CERT_FILE="${MONGODB_TLS_CERT_FILE:-/etc/mongodb-ssl/tls.crt}"
+                  TLS_KEY_FILE="${MONGODB_TLS_KEY_FILE:-/etc/mongodb-ssl/tls.key}"
+                  echo "Configuration:"
+                  echo "  Namespace: $NAMESPACE"
+                  echo "  MongoDB Service: $MONGODB_SERVICE"
+                  echo "  StatefulSet Prefix: $STATEFULSET_PREFIX"
+
+                  echo "  PVC Prefix: $PVC_PREFIX"
+                  echo "  Max Replication Lag: ${MAX_REPLICATION_LAG_SECONDS}s"
+                  echo "  TLS Enabled: true"
+                  echo ""
+                  # Verify TLS certificates exist
+                  echo "Step 1: Verifying TLS Certificates"
+                  echo "======================================"
+                  if [ -f "$TLS_CA_FILE" ] && [ -f "$TLS_CERT_FILE" ] && [ -f
+                  "$TLS_KEY_FILE" ]; then
+                    echo "✓ TLS CA certificate found: $TLS_CA_FILE"
+                    echo "✓ TLS certificate found: $TLS_CERT_FILE"
+                    echo "✓ TLS key found: $TLS_KEY_FILE"
+                  else
+                    echo "✗ ERROR: TLS certificates not found!"
+                    ls -la /etc/mongodb-ssl/ || echo "  Directory not mounted"
+                    exit 1
+                  fi
+                  # Create combined PEM file for client authentication
+                  echo "Creating combined PEM file..."
+                  cat "$TLS_CERT_FILE" "$TLS_KEY_FILE" > /tmp/client.pem
+                  chmod 600 /tmp/client.pem
+                  echo "✓ Combined PEM file created"
+                  echo ""
+                  # Verify AWS credentials
+                  echo "Step 2: Verifying AWS Credentials"
+                  echo "======================================"
+                  AWS_IDENTITY=$(aws sts get-caller-identity --output json 2>&1)
+                  AWS_EXIT=$?
+                  if [ $AWS_EXIT -eq 0 ]; then
+                    ACCOUNT_ID=$(echo "$AWS_IDENTITY" | jq -r '.Account')
+                    ARN=$(echo "$AWS_IDENTITY" | jq -r '.Arn')
+                    echo "  ✓ AWS credentials valid"
+                    echo "  Account: $ACCOUNT_ID"
+                    echo "  ARN: $ARN"
+                  else
+                    echo "  ✗ AWS credentials not working!"
+                    echo "  Error: $AWS_IDENTITY"
+                    exit 1
+                  fi
+                  echo ""
+                  # Configure kubectl
+                  echo "Configuring kubectl..."
+                  kubectl config set-cluster kubernetes \
+                      --server=https://kubernetes.default.svc \
+                      --certificate-authority=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+                  kubectl config set-credentials mongodb-backup \
+                      --token=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+                  kubectl config set-context mongodb-backup \
+                      --cluster=kubernetes \
+                      --user=mongodb-backup \
+                      --namespace=$NAMESPACE
+                  kubectl config use-context mongodb-backup
+                  echo "✓ kubectl configured"
+                  echo ""
+                  # Step 3: Create Python Helper Script
+                  echo "Step 3: Creating MongoDB Operations Script"
+                  echo "======================================"
+                  cat > /tmp/mongodb_ops.py << 'PYEOF'
+                  #!/usr/bin/env python3
+                  import sys
+                  import os
+                  from pymongo import MongoClient
+                  from pymongo.errors import PyMongoError
+                  from datetime import datetime
+                  def get_mongo_client():
+                      """Create authenticated MongoDB client with TLS"""
+                      # For Percona MongoDB, pods are: mongodb-rs0-0, mongodb-rs0-1, mongodb-rs0-2
+                      # Headless service is: mongodb-rs0 (not the same as pod prefix)
+                      # Full FQDN: mongodb-rs0-0.mongodb-rs0.boxoffice.svc.cluster.local
+                      namespace = os.getenv('NAMESPACE', 'boxoffice')
+                      statefulset_prefix = os.getenv('STATEFULSET_PREFIX', 'mongodb-rs0')
+                      # Connect to first pod using headless service
+                      mongodb_host = f"{statefulset_prefix}-0.{statefulset_prefix}.{namespace}.svc.cluster.local"
+                      mongodb_port = int(os.getenv('MONGODB_PORT', '27017'))
+                      username = os.getenv('MONGODB_BACKUP_USER')
+                      password = os.getenv('MONGODB_BACKUP_PASSWORD')
+                      tls_enabled = os.getenv('MONGODB_TLS_ENABLED', 'false').lower() == 'true'
+                      tls_params = {}
+                      if tls_enabled:
+                          tls_params = {
+                              'tls': True,
+                              'tlsCAFile': '/etc/mongodb-ssl/ca.crt',
+                              'tlsCertificateKeyFile': '/tmp/client.pem',
+                              'tlsAllowInvalidHostnames': False
+                          }
+                      # Try connecting with replica set
+                      uri = f"mongodb://{username}:{password}@{mongodb_host}:{mongodb_port}/?authSource=admin&replicaSet=rs0"
+
+                      try:
+                          client = MongoClient(
+                              uri,
+                              serverSelectionTimeoutMS=10000,
+                              connectTimeoutMS=10000,
+                              socketTimeoutMS=10000,
+                              **tls_params
+                          )
+                          # Force connection
+                          client.admin.command('ping')
+                          return client
+                      except PyMongoError as e:
+                          # If headless service doesn't work, try direct pod IP
+                          print(f"Warning: Could not connect via headless service, trying pod service...", file=sys.stderr)
+                          try:
+                              # Try pod-specific service (mongodb-rs0-0 service)
+                              mongodb_host_direct = f"{statefulset_prefix}-0.{namespace}.svc.cluster.local"
+                              uri_direct = f"mongodb://{username}:{password}@{mongodb_host_direct}:{mongodb_port}/?authSource=admin"
+                              client = MongoClient(
+                                  uri_direct,
+                                  serverSelectionTimeoutMS=10000,
+                                  connectTimeoutMS=10000,
+                                  socketTimeoutMS=10000,
+                                  directConnection=True,
+                                  **tls_params
+                              )
+                              client.admin.command('ping')
+                              return client
+                          except PyMongoError as e2:
+                              print(f"ERROR: Failed to connect to MongoDB: {e}", file=sys.stderr)
+                              print(f"Also tried direct connection: {e2}", file=sys.stderr)
+                              sys.exit(1)
+                  def check_replication():
+                      """Check replica set status and show all members"""
+                      client = get_mongo_client()
+                      try:
+                          status = client.admin.command("replSetGetStatus")
+                          print("REPLICA_SET_STATUS:")
+                          for member in status["members"]:
+                              name = member["name"]
+                              state = member["stateStr"]
+                              health = member["health"]
+                              if state == "PRIMARY":
+                                  print(f"  {name}: {state} (health={health})")
+                              else:
+                                  lag_seconds = 0
+                                  if "optimeDate" in member and state == "SECONDARY":
+                                      lag = datetime.utcnow() - member["optimeDate"]
+                                      lag_seconds = lag.total_seconds()
+                                  print(f"  {name}: {state} (health={health}, lag={lag_seconds:.2f}s)")
+                      except PyMongoError as e:
+                          print(f"ERROR: {e}", file=sys.stderr)
+                          sys.exit(1)
+                      finally:
+                          client.close()
+                  def find_secondary():
+                      """Find the best SECONDARY node (lowest replication lag)"""
+                      client = get_mongo_client()
+                      try:
+                          status = client.admin.command("replSetGetStatus")
+                          secondaries = []
+                          for member in status["members"]:
+                              if member["stateStr"] == "SECONDARY" and member["health"] == 1:
+                                  if "optimeDate" in member:
+                                      lag = datetime.utcnow() - member["optimeDate"]
+                                      lag_seconds = lag.total_seconds()
+                                      secondaries.append({
+                                          "name": member["name"],
+                                          "lag": lag_seconds
+                                      })
+                          if not secondaries:
+                              print("ERROR: No healthy SECONDARY found", file=sys.stderr)
+                              sys.exit(1)
+                          # Sort by lag (lowest first)
+                          secondaries.sort(key=lambda x: x["lag"])
+                          best = secondaries[0]
+                          # Output: hostname|lag
+                          print(f"{best['name']}|{best['lag']:.2f}")
+                      except PyMongoError as e:
+                          print(f"ERROR: {e}", file=sys.stderr)
+                          sys.exit(1)
+                      finally:
+                          client.close()
+                  if __name__ == "__main__":
+                      if len(sys.argv) < 2:
+                          print("Usage: mongodb_ops.py <command>")
+                          print("Commands: find-secondary, check-replication")
+                          sys.exit(1)
+                      cmd = sys.argv[1]
+                      if cmd == 'find-secondary':
+                          find_secondary()
+                      elif cmd == 'check-replication':
+                          check_replication()
+                      else:
+                          print(f"Unknown command: {cmd}")
+                          sys.exit(1)
+                  PYEOF
+                  chmod +x /tmp/mongodb_ops.py
+                  echo "✓ MongoDB operations script created"
+                  echo ""
+
+
+                  # Step 4: Check Replica Set Status
+                  echo "Step 4: Checking Replica Set Status"
+                  echo "======================================"
+                  python3 /tmp/mongodb_ops.py check-replication
+                  echo ""
+
+
+                  # Step 5: Find Best SECONDARY
+                  echo "Step 5: Finding Healthy SECONDARY Node"
+                  echo "======================================"
+                  SECONDARY_INFO=$(python3 /tmp/mongodb_ops.py find-secondary)
+                  if [ $? -ne 0 ]; then
+                    echo "✗ ERROR: No healthy SECONDARY found!"
+                    echo "  All members might be PRIMARY or unhealthy"
+                    echo "  Cannot proceed with backup from secondary"
+                    exit 1
+                  fi
+                  SECONDARY_HOST=$(echo "$SECONDARY_INFO" | cut -d'|' -f1)
+                  REPLICATION_LAG=$(echo "$SECONDARY_INFO" | cut -d'|' -f2)
+                  SECONDARY_POD=$(echo "$SECONDARY_HOST" | cut -d'.' -f1)
+                  echo "✓ Selected SECONDARY: $SECONDARY_POD"
+                  echo "  Replication lag: ${REPLICATION_LAG}s"
+                  echo ""
+
+
+                  # Step 6: Verify Replication Lag
+                  echo "Step 6: Verifying Replication Lag"
+                  echo "======================================"
+                  # Use awk instead of bc for float comparison
+                  LAG_CHECK=$(awk -v lag="$REPLICATION_LAG" -v
+                  max="$MAX_REPLICATION_LAG_SECONDS" 'BEGIN {print (lag < max) ?
+                  1 : 0}')
+                  if [ "$LAG_CHECK" -eq 0 ]; then
+                    echo "⚠ WARNING: Replication lag is high"
+                    echo "  Current lag: ${REPLICATION_LAG}s"
+                    echo "  Max acceptable: ${MAX_REPLICATION_LAG_SECONDS}s"
+                    echo "  Continuing anyway for RPO <24h requirement..."
+                  else
+                    echo "✓ Replication lag acceptable: ${REPLICATION_LAG}s"
+                  fi
+                  echo ""
+
+
+                  # Step 7: Get Volume ID for SECONDARY
+                  echo "Step 7: Getting EBS Volume ID"
+                  echo "======================================"
+                  # Extract pod number from hostname (e.g., mongodb-rs0-2 -> 2)
+                  POD_NUMBER=$(echo "$SECONDARY_POD" | grep -oE '[0-9]+$')
+                  PVC_NAME="${PVC_PREFIX}-${POD_NUMBER}"
+                  echo "  Secondary Pod: $SECONDARY_POD"
+                  echo "  PVC Name: $PVC_NAME"
+                  # Get PV name from PVC
+                  PV_NAME=$(kubectl get pvc $PVC_NAME -n $NAMESPACE -o
+                  jsonpath='{.spec.volumeName}')
+                  if [ -z "$PV_NAME" ]; then
+                    echo "✗ ERROR: Could not get PV name from PVC $PVC_NAME"
+                    exit 1
+                  fi
+                  echo "  PV Name: $PV_NAME"
+                  # Get EBS Volume ID from PV
+                  VOLUME_ID=$(kubectl get pv $PV_NAME -o
+                  jsonpath='{.spec.csi.volumeHandle}')
+                  if [ -z "$VOLUME_ID" ]; then
+                    echo "✗ ERROR: Could not get EBS Volume ID from PV $PV_NAME"
+                    exit 1
+                  fi
+                  echo "  ✓ EBS Volume ID: $VOLUME_ID"
+                  # Get volume details for tagging
+                  VOLUME_INFO=$(aws ec2 describe-volumes --volume-ids $VOLUME_ID
+                  --region $AWS_REGION --query
+                  'Volumes[0].[AvailabilityZone,Size]' --output text)
+                  VOLUME_AZ=$(echo "$VOLUME_INFO" | awk '{print $1}')
+                  VOLUME_SIZE=$(echo "$VOLUME_INFO" | awk '{print $2}')
+                  echo "  Volume AZ: $VOLUME_AZ"
+                  echo "  Volume Size: ${VOLUME_SIZE}Gi"
+                  echo ""
+
+
+                  # Step 8: Skipped - No lock needed for SECONDARY backup
+                  echo "Step 8: Lock Status"
+                  echo "======================================"
+                  echo "ℹ️  Skipping lock - not required for SECONDARY backup"
+                  echo "  Secondary receives replicated data, snapshot is
+                  crash-consistent"
+                  echo "  This avoids any impact on the replica set"
+                  echo ""
+
+
+                  # Step 9: Create EBS Snapshot
+                  echo "Step 9: Creating EBS Snapshot"
+                  echo "======================================"
+                  TIMESTAMP=$(date +%Y-%m-%d-%H-%M-%S)
+                  SNAPSHOT_DESCRIPTION="MongoDB backup from $SECONDARY_POD at
+                  $TIMESTAMP"
+                  echo "  Creating snapshot of volume: $VOLUME_ID"
+
+
+                  SNAPSHOT_ID=$(aws ec2 create-snapshot \
+                    --volume-id $VOLUME_ID \
+                    --description "$SNAPSHOT_DESCRIPTION" \
+                    --tag-specifications "ResourceType=snapshot,Tags=[
+                      {Key=Name,Value=mongodb-backup-$SECONDARY_POD-$TIMESTAMP},
+                      {Key=Application,Value=mongodb-backup},
+                      {Key=Environment,Value=production},
+                      {Key=BackupType,Value=ebs-snapshot},
+                      {Key=BackupSource,Value=secondary},
+                      {Key=SourcePod,Value=$SECONDARY_POD},
+                      {Key=SourcePVC,Value=$PVC_NAME},
+                      {Key=SourceVolume,Value=$VOLUME_ID},
+                      {Key=SourceAvailabilityZone,Value=$VOLUME_AZ},
+                      {Key=VolumeSize,Value=${VOLUME_SIZE}Gi},
+                      {Key=ReplicationLag,Value=${REPLICATION_LAG}s},
+                      {Key=Timestamp,Value=$TIMESTAMP},
+                      {Key=Namespace,Value=$NAMESPACE}
+                    ]" \
+                    --query 'SnapshotId' \
+                    --output text)
+                  if [ -z "$SNAPSHOT_ID" ]; then
+                    echo "✗ ERROR: Failed to create snapshot"
+                    exit 1
+                  fi
+                  echo "  ✓ Snapshot initiated: $SNAPSHOT_ID"
+                  echo ""
+
+
+                  # Step 10: Verify Snapshot Started (NO COUNTDOWN!)
+                  echo "Step 10: Verifying Snapshot Started"
+                  echo "======================================"
+                  echo "  Verifying snapshot $SNAPSHOT_ID..."
+                  SNAPSHOT_STATE=$(aws ec2 describe-snapshots \
+                    --snapshot-ids $SNAPSHOT_ID \
+                    --query 'Snapshots[0].State' \
+                    --output text)
+                  if [ "$SNAPSHOT_STATE" = "pending" ] || [ "$SNAPSHOT_STATE" =
+                  "completed" ]; then
+                    echo "  ✓ Snapshot verified (state: $SNAPSHOT_STATE)"
+                  elif [ "$SNAPSHOT_STATE" = "error" ]; then
+                    echo "  ✗ Snapshot failed!"
+                    exit 1
+                  else
+                    echo "  ⚠ Unexpected snapshot state: $SNAPSHOT_STATE"
+                    echo "    Snapshot may still be initializing..."
+                  fi
+                  echo ""
+
+
+                  # Step 11: Skipped - No unlock needed (we didn't lock)
+                  echo "Step 11: Lock Status"
+                  echo "======================================"
+                  echo "ℹ️  No unlock needed - SECONDARY was not locked"
+                  echo ""
+                  # Step 12: Summary
+                  echo "=========================================="
+                  echo "✓ Backup Complete!"
+                  echo "=========================================="
+                  echo ""
+                  echo "Summary:"
+                  echo "  Snapshot ID: $SNAPSHOT_ID"
+                  echo "  Source: $SECONDARY_POD (SECONDARY)"
+                  echo "  Volume: $VOLUME_ID (${VOLUME_SIZE}Gi, AZ: $VOLUME_AZ)"
+                  echo "  Replication Lag: ${REPLICATION_LAG}s"
+                  echo "  Timestamp: $TIMESTAMP"
+                  echo ""
+                  echo "ℹ️  Snapshot will complete in background"
+                  echo "   Typical completion time:"
+                  echo "     - 10Gi:  1-2 minutes"
+                  echo "     - 100Gi: 10-15 minutes"
+                  echo "     - 1Ti:   1-2 hours"
+                  echo "     - 5Ti+:  4-8 hours"
+                  echo ""
+                  echo "Monitor snapshot completion:"
+                  echo "  aws ec2 describe-snapshots --snapshot-ids $SNAPSHOT_ID
+                  --region $AWS_REGION --query 'Snapshots[0].[State,Progress]'"
+                  echo ""
+                  echo "Recovery command:"
+                  echo "  aws ec2 create-volume --snapshot-id $SNAPSHOT_ID
+                  --availability-zone $VOLUME_AZ --volume-type gp3"
+                  echo ""
+                  echo "=========================================="
+                  echo "Job Complete (Snapshot Continues in AWS)"
+                  echo "=========================================="
+            env:
+            - name: AWS_REGION
+              value: eu-central-1
+            - name: AWS_DEFAULT_REGION
+              value: eu-central-1
+            - name: NAMESPACE
+              value: boxoffice
+            - name: MONGODB_SERVICE
+              value: mongodb-rs0.boxoffice.svc.cluster.local
+            - name: STATEFULSET_PREFIX
+              value: mongodb-rs0
+            - name: PVC_PREFIX
+              value: mongod-data-mongodb-rs0
+            - name: MAX_REPLICATION_LAG_SECONDS
+              value: "300"
+            - name: MONGODB_TLS_ENABLED
+              value: "true"
+            - name: MONGODB_TLS_CA_FILE
+              value: /etc/mongodb-ssl/ca.crt
+            - name: MONGODB_TLS_CERT_FILE
+              value: /etc/mongodb-ssl/tls.crt
+            - name: MONGODB_TLS_KEY_FILE
+              value: /etc/mongodb-ssl/tls.key
+            - name: MONGODB_BACKUP_USER
+              valueFrom:
+                secretKeyRef:
+                  key: MONGODB_BACKUP_USER
+                  name: mongodb-secrets
+            - name: MONGODB_BACKUP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: MONGODB_BACKUP_PASSWORD
+                  name: mongodb-secrets
+            image: 806998513351.dkr.ecr.eu-central-1.amazonaws.com/aws-mongo-backup-helper:1.0.0
+            imagePullPolicy: Always
+            name: backup
+            resources:
+              limits:
+                cpu: 500m
+                memory: 1Gi
+              requests:
+                cpu: 200m
+                memory: 512Mi
+            terminationMessagePath: /dev/termination-log
+            terminationMessagePolicy: File
+            volumeMounts:
+            - mountPath: /etc/mongodb-ssl
+              name: mongodb-ssl
+              readOnly: true
+            - mountPath: /etc/mongodb-secrets
+              name: mongodb-secrets
+              readOnly: true
+          dnsPolicy: ClusterFirst
+          restartPolicy: OnFailure
+          schedulerName: default-scheduler
+          securityContext:
+            runAsUser: 0
+          serviceAccount: mongodb-backup
+          serviceAccountName: mongodb-backup
+          terminationGracePeriodSeconds: 30
+          volumes:
+          - name: mongodb-ssl
+            secret:
+              defaultMode: 288
+              secretName: mongodb-ssl
+          - name: mongodb-secrets
+            secret:
+              defaultMode: 288
+              secretName: mongodb-secrets
+      ttlSecondsAfterFinished: 3600
+  schedule: 0 2 * * *
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 7
+  suspend: false
+
+
